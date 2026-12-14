@@ -201,21 +201,75 @@ impl Stops {
     }
 }
 
-/// The wait before a failed store call is tried again, `None` once the store has closed, or the
-/// fatal failure that ends delivery.
-fn after_store_failure(
-    error: StoreError,
-    backoff: &mut StoreBackoff,
-) -> Result<Option<Duration>, DeliveryFatal> {
-    match error {
-        StoreError::Closed => Ok(None),
-        StoreError::Fatal(error) => Err(DeliveryFatal(StoreError::Fatal(error))),
-        // The read already took its whole time limit, or the clock jumped past it.
-        StoreError::TimedOut => Ok(Some(Duration::ZERO)),
-        error => {
-            tracing::warn!(%error, "a delivery store call failed");
-            Ok(Some(backoff.failed()))
+/// How an actor, or the supervisor, tries its failing store calls again: with a backoff, and
+/// counting the timed-out reads of the current streak so a streak is logged once, not per try.
+#[derive(Debug)]
+struct StoreRetry {
+    /// The actor's destination; `None` for the supervisor.
+    destination: Option<DestinationId>,
+    backoff: StoreBackoff,
+    /// Timed-out reads since the last call that answered.
+    timeouts: u32,
+}
+
+impl StoreRetry {
+    const fn new(destination: Option<DestinationId>) -> Self {
+        Self {
+            destination,
+            backoff: StoreBackoff { failures: 0 },
+            timeouts: 0,
         }
+    }
+
+    /// The wait before a store call that failed after `took` on the clock is tried again, `None`
+    /// once the store has closed, or the fatal failure that ends delivery.
+    fn failed(
+        &mut self,
+        error: StoreError,
+        took: Duration,
+    ) -> Result<Option<Duration>, DeliveryFatal> {
+        match error {
+            StoreError::Closed => Ok(None),
+            StoreError::Fatal(error) => Err(DeliveryFatal(StoreError::Fatal(error))),
+            // A call that took longer than the longest backoff already waited that long, or the
+            // clock jumped past the read's time limit: tried again at once, uncounted.
+            StoreError::TimedOut if took >= STORE_RETRY_CAP => Ok(Some(Duration::ZERO)),
+            // A first timeout is tried again at once too: the read took its whole time limit, or
+            // the clock jumped, which a read that answers in time again shows. One that keeps
+            // timing out backs off: tried again at once, it would hold one of the few read
+            // connections for ever, starving the web and the API.
+            StoreError::TimedOut => {
+                self.timeouts = self.timeouts.saturating_add(1);
+                if self.timeouts == 1 {
+                    return Ok(Some(Duration::ZERO));
+                }
+                if self.timeouts == 2 {
+                    tracing::warn!(
+                        destination = self.destination.map(tracing::field::display),
+                        "delivery store reads keep timing out; trying again with a backoff"
+                    );
+                }
+                Ok(Some(self.backoff.failed()))
+            }
+            error => {
+                tracing::warn!(%error, "a delivery store call failed");
+                Ok(Some(self.backoff.failed()))
+            }
+        }
+    }
+
+    /// Resets the backoff after a store call answered, and logs the end of a timeout streak.
+    fn answered(&mut self) {
+        if self.timeouts > 1 {
+            let timeouts = self.timeouts;
+            tracing::info!(
+                destination = self.destination.map(tracing::field::display),
+                timeouts,
+                "delivery store reads answer again after timing out"
+            );
+        }
+        self.timeouts = 0;
+        self.backoff.succeeded();
     }
 }
 
@@ -245,34 +299,49 @@ where
 {
     /// Refreshes the actors on every commit, queue change and actor end until `stop`, and looks
     /// for inactive destinations with rows queued at the start, on queue changes and periodically.
+    /// After a failed store call it looks again only once its backoff has passed, whatever wakes
+    /// it before.
     async fn supervise(&mut self) -> Result<(), DeliveryFatal> {
-        let mut backoff = StoreBackoff::default();
+        let mut retry = StoreRetry::new(None);
+        let mut resume_at: Option<UtcMillis> = None;
         let (mut commits_open, mut queue_open) = (true, true);
         let mut sweep = true;
         loop {
             if self.stops.is_stopped() {
                 return Ok(());
             }
-            let mut wait = RECHECK;
-            match self.store.active_destinations().await {
-                Ok(active) => {
-                    backoff.succeeded();
-                    self.refresh(&active);
+            let now = self.shared.clock.now();
+            let backoff_left = resume_at
+                .map(|at| at.saturating_duration_since(now))
+                .filter(|left| !left.is_zero());
+            let wait = match backoff_left {
+                Some(left) => left,
+                None => {
+                    let mut failed: Option<Duration> = None;
+                    match self.store.active_destinations().await {
+                        Ok(active) => self.refresh(&active),
+                        Err(error) => match retry.failed(error, self.since(now))? {
+                            Some(wait) => failed = Some(wait),
+                            None => return Ok(()),
+                        },
+                    }
+                    if sweep {
+                        let started = self.shared.clock.now();
+                        match self.sweep().await {
+                            Ok(()) => sweep = false,
+                            Err(error) => match retry.failed(error, self.since(started))? {
+                                Some(wait) => failed = Some(failed.map_or(wait, |w| w.min(wait))),
+                                None => return Ok(()),
+                            },
+                        }
+                    }
+                    resume_at = failed.map(|wait| self.shared.clock.now().saturating_add(wait));
+                    if failed.is_none() {
+                        retry.answered();
+                    }
+                    failed.unwrap_or(RECHECK)
                 }
-                Err(error) => match after_store_failure(error, &mut backoff)? {
-                    Some(retry) => wait = retry,
-                    None => return Ok(()),
-                },
-            }
-            if sweep {
-                match self.sweep().await {
-                    Ok(()) => sweep = false,
-                    Err(error) => match after_store_failure(error, &mut backoff)? {
-                        Some(retry) => wait = wait.min(retry),
-                        None => return Ok(()),
-                    },
-                }
-            }
+            };
             tokio::select! {
                 biased;
                 () = self.stops.stopped() => return Ok(()),
@@ -287,6 +356,11 @@ where
                 () = self.shared.clock.sleep(wait) => sweep = true,
             }
         }
+    }
+
+    /// The time on the clock since `started`.
+    fn since(&self, started: UtcMillis) -> Duration {
+        self.shared.clock.now().saturating_duration_since(started)
     }
 
     /// Tells each actor whether its destination is still active, and starts one for each active
@@ -364,7 +438,7 @@ where
             stops: self.stops.clone(),
             in_flight: JoinSet::new(),
             limited: HashMap::new(),
-            backoff: StoreBackoff::default(),
+            retry: StoreRetry::new(Some(destination.id)),
         };
         let task = self.tasks.spawn(actor.run());
         self.by_task.insert(task.id(), destination.id);
@@ -494,31 +568,43 @@ struct Actor<S> {
     /// The 429s of rows waiting for another request, which use none of their tries (A §7.3).
     /// Kept in memory: after a restart a row's earlier 429s count as tries (store follow-up).
     limited: HashMap<DeliveryId, u32>,
-    backoff: StoreBackoff,
+    retry: StoreRetry,
 }
 
 impl<S> Actor<S>
 where
     S: DeliveryQueue + DestinationStore + Clone + Send + Sync + 'static,
 {
+    /// Claims and sends until it is stopped, or its destination is no longer active and nothing
+    /// is queued or in flight. After a failed store call it claims again only once its backoff
+    /// has passed, whatever wakes it before; requests in flight still settle meanwhile.
     async fn run(mut self) -> Result<(), DeliveryFatal> {
         let mut stopping = false;
+        let mut retry_at: Option<UtcMillis> = None;
         let (mut commits_open, mut queue_open, mut listed_open) = (true, true, true);
         loop {
             stopping |= self.stops.is_stopped();
-            let mut retry_at = None;
             let mut queue = None;
-            if !stopping {
+            let backing_off = retry_at.is_some_and(|at| self.shared.clock.now() < at);
+            if !stopping && !backing_off {
+                retry_at = None;
+                let started = self.shared.clock.now();
                 match self.fill().await {
                     Ok(Queue::Stopped) => stopping = true,
                     Ok(filled) => {
-                        self.backoff.succeeded();
+                        self.retry.answered();
                         queue = Some(filled);
                     }
-                    Err(error) => match after_store_failure(error, &mut self.backoff)? {
-                        Some(wait) => retry_at = Some(self.shared.clock.now().saturating_add(wait)),
-                        None => stopping = true,
-                    },
+                    Err(error) => {
+                        let now = self.shared.clock.now();
+                        match self
+                            .retry
+                            .failed(error, now.saturating_duration_since(started))?
+                        {
+                            Some(wait) => retry_at = Some(now.saturating_add(wait)),
+                            None => stopping = true,
+                        }
+                    }
                 }
             }
             if self.in_flight.is_empty() {
@@ -951,8 +1037,7 @@ impl<S: DeliveryQueue + DestinationStore> Request<S> {
 }
 
 /// Waits between tries of a failing store call: 1 s doubling up to 30 s. A read stopped by its
-/// time limit is not counted: it already waited that long, or the clock jumped, and it is tried
-/// again at once.
+/// time limit counts from its second time in a row (`StoreRetry::failed`).
 #[derive(Clone, Copy, Debug, Default)]
 struct StoreBackoff {
     failures: u32,
@@ -988,5 +1073,48 @@ mod tests {
         };
         assert_eq!(long.failed(), STORE_RETRY_CAP);
         assert_eq!(long.failed(), STORE_RETRY_CAP);
+    }
+
+    /// The waits after each of `errors`, each failing after `took`, in seconds.
+    fn waits(retry: &mut StoreRetry, errors: usize, took: Duration) -> Vec<u64> {
+        (0..errors)
+            .map(|_| {
+                let wait = retry.failed(StoreError::TimedOut, took);
+                wait.ok().flatten().map_or(u64::MAX, |wait| wait.as_secs())
+            })
+            .collect()
+    }
+
+    #[test]
+    fn timed_out_reads_are_tried_again_at_once_then_back_off() {
+        let mut retry = StoreRetry::new(None);
+        let limit = Duration::from_secs(2);
+        assert_eq!(waits(&mut retry, 8, limit), [0, 1, 2, 4, 8, 16, 30, 30]);
+        retry.answered();
+        assert_eq!(waits(&mut retry, 3, limit), [0, 1, 2]);
+    }
+
+    #[test]
+    fn a_read_that_took_longer_than_the_longest_backoff_is_tried_again_at_once() {
+        let mut retry = StoreRetry::new(None);
+        let limit = Duration::from_secs(2);
+        assert_eq!(waits(&mut retry, 3, limit), [0, 1, 2]);
+        assert_eq!(waits(&mut retry, 2, STORE_RETRY_CAP), [0, 0]);
+        assert_eq!(waits(&mut retry, 1, limit), [4]);
+    }
+
+    #[test]
+    fn other_failures_back_off_from_the_first() {
+        let mut retry = StoreRetry::new(None);
+        let failed = |retry: &mut StoreRetry| {
+            let error = StoreError::Backend("disk busy".into());
+            retry.failed(error, Duration::ZERO).ok().flatten()
+        };
+        assert_eq!(failed(&mut retry), Some(Duration::from_secs(1)));
+        assert_eq!(failed(&mut retry), Some(Duration::from_secs(2)));
+        assert!(matches!(
+            retry.failed(StoreError::Closed, Duration::ZERO),
+            Ok(None)
+        ));
     }
 }

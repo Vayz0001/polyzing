@@ -2932,3 +2932,425 @@ async fn a_refusal_authorized_before_a_re_enable_does_not_disable_again() {
     assert_eq!(h.notices().await.len(), 1);
     assert_eq!(lock(&h.engine.activations).len(), 1);
 }
+
+/// The actors' store, whose `next_due` reads of the destinations set to time out fail at once as
+/// reads past the read pool's time limit do, counted.
+#[derive(Clone)]
+struct TimingOut {
+    inner: SqliteStore,
+    timing_out: Arc<Mutex<std::collections::HashSet<DestinationId>>>,
+    timeouts: Arc<watch::Sender<u32>>,
+}
+
+#[cfg(test)]
+impl TimingOut {
+    fn new(h: &Harness) -> Self {
+        Self {
+            inner: h.store.clone(),
+            timing_out: Arc::default(),
+            timeouts: Arc::new(watch::Sender::new(0)),
+        }
+    }
+
+    /// Whether `destination`'s reads time out, counting the read when they do.
+    fn times_out(&self, destination: DestinationId) -> bool {
+        let times_out = lock(&self.timing_out).contains(&destination);
+        if times_out {
+            self.timeouts.send_modify(|timeouts| *timeouts += 1);
+        }
+        times_out
+    }
+
+    fn set(&self, destination: DestinationId, times_out: bool) {
+        let mut timing_out = lock(&self.timing_out);
+        if times_out {
+            timing_out.insert(destination);
+        } else {
+            timing_out.remove(&destination);
+        }
+    }
+
+    fn timeouts(&self) -> u32 {
+        *self.timeouts.borrow()
+    }
+
+    /// Waits until at least `count` reads have timed out, then lets the actor reach its wait, so
+    /// the test advances the clock only once the actor has read it.
+    async fn wait_for_timeouts(&self, count: u32) {
+        let mut timeouts = self.timeouts.subscribe();
+        let waited = tokio::time::timeout(PATIENCE, timeouts.wait_for(|made| *made >= count)).await;
+        waited
+            .expect("timed out waiting for timed-out reads")
+            .unwrap();
+        quiet().await;
+    }
+}
+
+#[cfg(test)]
+impl DeliveryQueue for TimingOut {
+    async fn claim(
+        &self,
+        tenant: TenantId,
+        destination: DestinationId,
+        token: &ClaimToken,
+        now: UtcMillis,
+        lease: Duration,
+        max: NonZeroU32,
+    ) -> StoreResult<Vec<ClaimedDelivery>> {
+        self.inner
+            .claim(tenant, destination, token, now, lease, max)
+            .await
+    }
+
+    async fn mark_sent(
+        &self,
+        tenant: TenantId,
+        delivery: DeliveryId,
+        token: &ClaimToken,
+        now: UtcMillis,
+    ) -> StoreResult<LeaseOutcome> {
+        self.inner.mark_sent(tenant, delivery, token, now).await
+    }
+
+    async fn complete(
+        &self,
+        tenant: TenantId,
+        delivery: DeliveryId,
+        token: &ClaimToken,
+        external: Option<&ExternalId>,
+        now: UtcMillis,
+    ) -> StoreResult<AttemptCommit> {
+        self.inner
+            .complete(tenant, delivery, token, external, now)
+            .await
+    }
+
+    async fn retry_at(
+        &self,
+        tenant: TenantId,
+        delivery: DeliveryId,
+        token: &ClaimToken,
+        at: UtcMillis,
+        error: &DeliveryError,
+        now: UtcMillis,
+    ) -> StoreResult<AttemptCommit> {
+        self.inner
+            .retry_at(tenant, delivery, token, at, error, now)
+            .await
+    }
+
+    async fn fail(
+        &self,
+        tenant: TenantId,
+        delivery: DeliveryId,
+        token: &ClaimToken,
+        error: &DeliveryError,
+        disposition: FailDisposition,
+        now: UtcMillis,
+    ) -> StoreResult<AttemptCommit> {
+        self.inner
+            .fail(tenant, delivery, token, error, disposition, now)
+            .await
+    }
+
+    async fn expire(
+        &self,
+        tenant: TenantId,
+        delivery: DeliveryId,
+        token: &ClaimToken,
+        max_delivery_delay: Duration,
+        now: UtcMillis,
+    ) -> StoreResult<LeaseOutcome> {
+        self.inner
+            .expire(tenant, delivery, token, max_delivery_delay, now)
+            .await
+    }
+
+    async fn skip(
+        &self,
+        tenant: TenantId,
+        delivery: DeliveryId,
+        token: &ClaimToken,
+        reason: &SkipReason,
+        now: UtcMillis,
+    ) -> StoreResult<LeaseOutcome> {
+        self.inner.skip(tenant, delivery, token, reason, now).await
+    }
+
+    async fn renew(
+        &self,
+        tenant: TenantId,
+        delivery: DeliveryId,
+        token: &ClaimToken,
+        until: UtcMillis,
+    ) -> StoreResult<LeaseOutcome> {
+        self.inner.renew(tenant, delivery, token, until).await
+    }
+
+    async fn next_due(
+        &self,
+        tenant: TenantId,
+        destination: DestinationId,
+    ) -> StoreResult<Option<UtcMillis>> {
+        if self.times_out(destination) {
+            return Err(polyzing_store::error::StoreError::TimedOut);
+        }
+        self.inner.next_due(tenant, destination).await
+    }
+
+    async fn release_all_leases(&self, now: UtcMillis) -> StoreResult<u64> {
+        self.inner.release_all_leases(now).await
+    }
+
+    async fn due_digests(&self, now: UtcMillis) -> StoreResult<Vec<DueDigest>> {
+        self.inner.due_digests(now).await
+    }
+
+    async fn digest_members(
+        &self,
+        tenant: TenantId,
+        digest: DigestId,
+    ) -> StoreResult<Vec<DigestMember>> {
+        self.inner.digest_members(tenant, digest).await
+    }
+
+    async fn close_digest(
+        &self,
+        tenant: TenantId,
+        digest: DigestId,
+        decision: &DigestClose,
+        now: UtcMillis,
+    ) -> StoreResult<Option<DeliveryId>> {
+        self.inner.close_digest(tenant, digest, decision, now).await
+    }
+
+    async fn requeue_skipped(
+        &self,
+        tenant: TenantId,
+        destination: DestinationId,
+        now: UtcMillis,
+    ) -> StoreResult<u64> {
+        self.inner.requeue_skipped(tenant, destination, now).await
+    }
+
+    async fn due_system_notices(
+        &self,
+        tenant: TenantId,
+        now: UtcMillis,
+        limit: NonZeroU32,
+    ) -> StoreResult<Vec<SystemNotice>> {
+        self.inner.due_system_notices(tenant, now, limit).await
+    }
+}
+
+#[cfg(test)]
+impl DestinationStore for TimingOut {
+    async fn create_destination(
+        &self,
+        tenant: TenantId,
+        destination: &NewDestination,
+        limits: &Limits,
+        actor: AuditActor,
+        now: UtcMillis,
+    ) -> StoreResult<(DestinationId, ConfigRevision)> {
+        self.inner
+            .create_destination(tenant, destination, limits, actor, now)
+            .await
+    }
+
+    async fn update_destination(
+        &self,
+        tenant: TenantId,
+        id: DestinationId,
+        patch: &DestinationPatch,
+        actor: AuditActor,
+        now: UtcMillis,
+    ) -> StoreResult<(ConfigRevision, StoredDestination)> {
+        self.inner
+            .update_destination(tenant, id, patch, actor, now)
+            .await
+    }
+
+    async fn rotate_destination_secret(
+        &self,
+        tenant: TenantId,
+        id: DestinationId,
+        patch: &DestinationPatch,
+        actor: AuditActor,
+        now: UtcMillis,
+    ) -> StoreResult<(ConfigRevision, StoredDestination)> {
+        self.inner
+            .rotate_destination_secret(tenant, id, patch, actor, now)
+            .await
+    }
+
+    async fn set_destination_status(
+        &self,
+        tenant: TenantId,
+        id: DestinationId,
+        change: &DestinationStatusChange,
+        actor: AuditActor,
+        now: UtcMillis,
+    ) -> StoreResult<ConfigRevision> {
+        self.inner
+            .set_destination_status(tenant, id, change, actor, now)
+            .await
+    }
+
+    async fn delete_destination(
+        &self,
+        tenant: TenantId,
+        id: DestinationId,
+        actor: AuditActor,
+        now: UtcMillis,
+    ) -> StoreResult<ConfigRevision> {
+        self.inner.delete_destination(tenant, id, actor, now).await
+    }
+
+    async fn destination(
+        &self,
+        tenant: TenantId,
+        id: DestinationId,
+    ) -> StoreResult<Option<StoredDestination>> {
+        self.inner.destination(tenant, id).await
+    }
+
+    async fn destinations(&self, tenant: TenantId) -> StoreResult<Vec<StoredDestination>> {
+        self.inner.destinations(tenant).await
+    }
+
+    async fn active_destinations(&self) -> StoreResult<Vec<ActiveDestination>> {
+        self.inner.active_destinations().await
+    }
+}
+
+#[cfg(test)]
+impl TenantStore for TimingOut {
+    async fn ensure_default_tenant(&self, now: UtcMillis) -> StoreResult<TenantId> {
+        self.inner.ensure_default_tenant(now).await
+    }
+
+    async fn create_tenant(&self, slug: &TenantSlug, now: UtcMillis) -> StoreResult<TenantId> {
+        self.inner.create_tenant(slug, now).await
+    }
+
+    async fn tenant(&self, tenant: TenantId) -> StoreResult<Option<Tenant>> {
+        self.inner.tenant(tenant).await
+    }
+
+    async fn tenants(&self) -> StoreResult<Vec<Tenant>> {
+        self.inner.tenants().await
+    }
+
+    async fn config_revision(&self, tenant: TenantId) -> StoreResult<ConfigRevision> {
+        self.inner.config_revision(tenant).await
+    }
+}
+
+/// Lets real time pass for the actors to do anything they would do without the clock moving.
+#[cfg(test)]
+async fn quiet() {
+    let rest = tokio::time::timeout(Duration::from_millis(100), std::future::pending::<()>());
+    rest.await.unwrap_err();
+}
+
+/// A destination whose queue read keeps running out of time is read again at once, as after a
+/// clock jump, then after 1 s, 2, 4, 8 and 16 s, then every 30 s, not at once in a loop, and a
+/// commit meanwhile does not cut the wait short. Once the read answers the rows are sent, and a
+/// later streak of timeouts starts from the beginning again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_timed_out_queue_read_backs_off_instead_of_spinning() {
+    let mut h = Harness::open().await;
+    let hook = h.destination(DestinationKind::Webhook, "hook").await;
+    let (first, item) = h.alert(hook);
+    h.commit(item).await;
+    let store = TimingOut::new(&h);
+    store.set(hook.id, true);
+    h.start_with(store.clone());
+
+    store.wait_for_timeouts(2).await;
+    assert_eq!(store.timeouts(), 2);
+    let (second, item) = h.alert(hook);
+    h.commit(item).await;
+    quiet().await;
+    assert_eq!(store.timeouts(), 2);
+
+    let mut reads = 2;
+    for wait in [1, 2, 4, 8, 16, 30, 30] {
+        h.clock
+            .advance(Duration::from_secs(wait) - Duration::from_millis(1));
+        quiet().await;
+        assert_eq!(
+            store.timeouts(),
+            reads,
+            "read again before its {wait} s wait"
+        );
+        h.clock.advance(Duration::from_millis(1));
+        reads += 1;
+        store.wait_for_timeouts(reads).await;
+    }
+    quiet().await;
+    assert_eq!(store.timeouts(), reads);
+    assert!(h.sender.log().is_empty());
+
+    store.set(hook.id, false);
+    h.clock.advance(Duration::from_secs(30));
+    h.settled(&first, |record| record.status == DeliveryStatus::Sent)
+        .await;
+    h.settled(&second, |record| record.status == DeliveryStatus::Sent)
+        .await;
+
+    store.set(hook.id, true);
+    let (third, item) = h.alert(hook);
+    h.commit(item).await;
+    store.wait_for_timeouts(reads + 2).await;
+    store.set(hook.id, false);
+    h.clock.advance(Duration::from_secs(1));
+    h.settled(&third, |record| record.status == DeliveryStatus::Sent)
+        .await;
+    h.stop().await.unwrap();
+    assert_eq!(store.timeouts(), reads + 2);
+}
+
+/// A destination whose queue read keeps timing out holds up no other destination.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_destination_whose_reads_time_out_does_not_hold_up_another() {
+    let mut h = Harness::open().await;
+    let stuck = h.destination(DestinationKind::Webhook, "stuck").await;
+    let quick = h
+        .destination(DestinationKind::DiscordWebhook, "quick")
+        .await;
+    let (held, a) = h.alert(stuck);
+    let (next, b) = h.alert(quick);
+    h.commit(a).await;
+    h.commit(b).await;
+    let store = TimingOut::new(&h);
+    store.set(stuck.id, true);
+    h.start_with(store.clone());
+
+    h.settled(&next, |record| record.status == DeliveryStatus::Sent)
+        .await;
+    store.wait_for_timeouts(2).await;
+    assert_eq!(store.timeouts(), 2);
+    assert_eq!(h.record(&held).await.status, DeliveryStatus::Pending);
+    h.stop().await.unwrap();
+}
+
+/// A stop during a backoff ends delivery at once: the clock never moves, so waiting for the
+/// backoff to pass would never end.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_stop_during_a_store_backoff_ends_delivery_at_once() {
+    let mut h = Harness::open().await;
+    let hook = h.destination(DestinationKind::Webhook, "hook").await;
+    let (row, item) = h.alert(hook);
+    h.commit(item).await;
+    let store = TimingOut::new(&h);
+    store.set(hook.id, true);
+    h.start_with(store.clone());
+
+    store.wait_for_timeouts(2).await;
+    h.stop().await.unwrap();
+    assert_eq!(store.timeouts(), 2);
+    assert_eq!(h.record(&row).await.status, DeliveryStatus::Pending);
+    assert!(h.sender.log().is_empty());
+}
