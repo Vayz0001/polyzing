@@ -169,6 +169,42 @@ wallets) the process took 629-804 MB with glibc's defaults and 132-135 MB with i
 but a binary built for musl ignores it. If you run the binary some other way, set it in that
 environment too.
 
+## Install from a release
+
+`install.sh` at the root of this repository installs a named release's binary on Linux x86_64 or
+aarch64. It works once v0.1.0 is published. Download it, read it, then run it with the release you
+chose; there is no "latest", and a piped `curl | bash` without `--version` is refused:
+
+```sh
+curl --proto '=https' --tlsv1.2 -fsSLO https://raw.githubusercontent.com/Vayz0001/polyzing/main/install.sh
+less install.sh
+bash install.sh --version v0.1.0 --dry-run   # downloads and verifies, then prints what it would do
+bash install.sh --version v0.1.0             # as root for the default /usr/local
+```
+
+It downloads `polyzing-linux-<arch>.tar.gz` and `SHA256SUMS` from the GitHub release, checks the
+tarball against its line in `SHA256SUMS`, checks the build-provenance attestation when the
+GitHub CLI (`gh`) is installed (and stops if that fails), and installs only the `polyzing` binary,
+mode 0755, at `<prefix>/bin/polyzing`. `--prefix DIR` installs elsewhere, such as
+`--prefix "$HOME/.local"` without root. `--systemd` (as root, default prefix) also installs
+`docs/polyzing.service` from the same tag, creates the `polyzing` user and `/var/lib/polyzing`, and
+runs `systemctl daemon-reload`; it does not enable or start the service, and prints the commands
+that do. The script never calls `sudo`. Release binaries are built on Ubuntu 24.04 and need glibc
+2.39 or newer. `bash install.sh -h` lists the options.
+
+To verify a release by hand instead, in a directory holding the tarball and `SHA256SUMS`:
+
+```sh
+sha256sum --check --ignore-missing SHA256SUMS
+gh attestation verify polyzing-linux-x86_64.tar.gz --repo Vayz0001/polyzing \
+  --signer-workflow github.com/Vayz0001/polyzing/.github/workflows/release.yml
+tar -xzf polyzing-linux-x86_64.tar.gz polyzing
+install -m 0755 polyzing /usr/local/bin/polyzing
+```
+
+The attestation covers each tarball listed in `SHA256SUMS`, so `gh attestation verify` takes the
+tarball itself.
+
 ## Without Docker: systemd
 
 `docs/polyzing.service` is the unit: it runs as the `polyzing` user with
