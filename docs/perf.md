@@ -185,6 +185,38 @@ and its per-50-round maximum rose with the backlog, as the reviewers saw (69 ms 
 9. **Helper copies.** The percentile helper is repeated in four bench files and U06b's
    `create_log`/`fill` in `u39_bench_backup`, because U39 owns only its own files. A shared
    testkit helper would need the owner's approval.
+10. **Gamma bandwidth (U67).** The live recording L24 run-05 (35 min, 3 followed wallets, one
+   book token, lifecycle on) has 1,931 Gamma GETs and 1.0 GB of bodies, the decoded JSON the
+   recorder keeps. About 860 MB of it (86%, 1,064 pages of 100, 106,000 open markets) is the
+   first sync of an empty store, which runs once per install, not on a timer, so the 35 minutes
+   do not scale to a day. From minute 8 on (27 min) the steady state is about 6.5 GB a day of
+   decoded bodies:
+
+   | Request group | Requests | Body MB | GB/day |
+   |---|---|---|---|
+   | `closedTime` first page (20) | 162 | 27.3 | 1.46 |
+   | `closedTime` next pages | 137 | 26.3 | 1.40 |
+   | `createdAt` first page (20) | 162 | 25.2 | 1.34 |
+   | `createdAt` next pages | 147 | 22.3 | 1.19 |
+   | by condition (up to 44 ids) | 166 | 20.0 | 1.07 |
+
+   Of the 12,160 markets the ordered reads listed, 1,163 were new: each 10 s read re-reads the
+   30 s overlap, at least a page of 20, and after a burst (40 markets created within 4 s at the
+   hour, dozens closed at once) the overlap holds the burst until 30 s have passed. A market is
+   8-10 KB: `events` 36%, `tags` 15%, `description` 12%. The client asks for gzip, and these
+   bodies gzip 13-15 times (reads by condition 8 times), so on the wire the steady state is
+   about 0.5 GB a day. Whether Gamma serves gzip was not confirmed from the recording, which
+   keeps no response headers (the research notes say it does); no ETag or Last-Modified is
+   known either, and the cache buster rules out the CDN's 300 s cache. Reads by condition
+   repeated no market within the hour, as designed.
+   Remaining candidates: reads by condition (1.07 GB a day decoded, bound by their documented
+   hourly freshness), and dropping fields such as `events`, for which no Gamma parameter is
+   known. Considered and not taken: reads of only what is new between overlap reads every
+   60 s, which replayed on the recording cut the ordered reads from 5.39 to 2.55 GB a day
+   decoded, about 0.2 GB a day on the wire (0.5 to 0.3). It finds a market Gamma shows late
+   (about one new market in ten, by up to 6 s) within 60 s instead of 10 s, a freshness loss
+   for listing alerts, for a saving that does not matter on a self-hosted box, and it departs
+   from A §3.5.
 
 ## Owner questions
 
