@@ -15,6 +15,11 @@ pub const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
 /// The size a WAL is cut back to when it restarts after a checkpoint: 64 MiB (A §10.1).
 pub const JOURNAL_SIZE_LIMIT_BYTES: i64 = 64 * 1024 * 1024;
 
+/// The writer's page cache: 16 MiB. SQLite's 2 MiB default holds too few of the index pages a batch
+/// of alerts touches, so the writer read them again and spilled dirty ones. 64 MiB measured no
+/// faster (docs/perf.md).
+pub const WRITER_CACHE_KIB: i64 = 16 * 1024;
+
 /// Why a connection could not be configured.
 #[derive(Debug, thiserror::Error)]
 pub enum PragmaError {
@@ -28,8 +33,8 @@ pub enum PragmaError {
 }
 
 /// Configures the write connection: `busy_timeout`, WAL, `synchronous=FULL` (in WAL, NORMAL can
-/// lose acknowledged commits on power loss), foreign keys, `journal_size_limit` and
-/// `wal_autocheckpoint=0`.
+/// lose acknowledged commits on power loss), foreign keys, `journal_size_limit`,
+/// `wal_autocheckpoint=0` and a page cache of [`WRITER_CACHE_KIB`].
 ///
 /// The writer never checkpoints while it runs, so no commit pays for one: checkpoints belong to the
 /// maintenance connection (U06b, A §10.1), and the writer runs only one, on a clean stop, after its
@@ -48,6 +53,8 @@ pub fn configure_writer(conn: &Connection, busy_timeout: Duration) -> Result<(),
     conn.pragma_update(None, "foreign_keys", "ON")?;
     conn.pragma_update(None, "journal_size_limit", JOURNAL_SIZE_LIMIT_BYTES)?;
     conn.pragma_update(None, "wal_autocheckpoint", 0)?;
+    // Negative: SQLite reads it as KiB, not pages.
+    conn.pragma_update(None, "cache_size", -WRITER_CACHE_KIB)?;
     Ok(())
 }
 
