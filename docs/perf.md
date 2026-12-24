@@ -344,7 +344,7 @@ and its per-50-round maximum rose with the backlog, as the reviewers saw (69 ms 
    (about one new market in ten, by up to 6 s) within 60 s instead of 10 s, a freshness loss
    for listing alerts, for a saving that does not matter on a self-hosted box, and it departs
    from A §3.5.
-11. **Writer caches.** The write connection ran on SQLite's 2 MiB page cache and rusqlite's 16
+11. **Writer caches.** The write connection ran on SQLite's 2,000 KiB page cache and rusqlite's 16
     cached statements. It now keeps 16 MiB (`pragmas::WRITER_CACHE_KIB`) and 128 statements, and
     the per-item rule-state, suppression and counter writes and `highest_seq` are cached
     statements. The SQL is unchanged. Measured on 2026-12-23 against 8bd9144, four runs each,
@@ -359,9 +359,11 @@ and its per-50-round maximum rose with the backlog, as the reviewers saw (69 ms 
     | Ingest, single posts from 32 clients | 972-1,029 events/s | 939-1,019 events/s |
 
     The 10 ms budget for a 256-item commit is still missed. A 64 MiB cache was no faster than 16.
-    The cache can add up to 14 MiB to the writer's memory; RSS was not measured again. A fat-LTO,
-    one-codegen-unit build did not move commits or ingest (it parsed CLOB frames about 9% faster),
-    so the release profile is unchanged.
+    The page-cache target is about 14 MiB higher; page overhead and the cached statements come on
+    top, and RSS was not measured again. The two caches and the cached statements were shipped
+    together: apart, 128 statements alone made little difference and 16 MiB alone most of it. A
+    fat-LTO, one-codegen-unit build did not move commits or ingest (it parsed CLOB frames about 9%
+    faster), so the release profile is unchanged.
 
 ## Owner questions
 

@@ -218,8 +218,8 @@ async fn the_write_connection_has_its_larger_page_cache() {
         })
         .await
         .unwrap();
-    // Negative means KiB.
-    assert_eq!(cache, -pragmas::WRITER_CACHE_KIB);
+    // Negative means KiB; SQLite's default is -2000.
+    assert_eq!(cache, -16 * 1024);
     writer.shutdown().await.unwrap();
 }
 

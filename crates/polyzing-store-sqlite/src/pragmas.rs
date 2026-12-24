@@ -15,9 +15,8 @@ pub const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
 /// The size a WAL is cut back to when it restarts after a checkpoint: 64 MiB (A §10.1).
 pub const JOURNAL_SIZE_LIMIT_BYTES: i64 = 64 * 1024 * 1024;
 
-/// The writer's page cache: 16 MiB. SQLite's 2 MiB default holds too few of the index pages a batch
-/// of alerts touches, so the writer read them again and spilled dirty ones. 64 MiB measured no
-/// faster (docs/perf.md).
+/// The writer's page cache target: 16 MiB, against SQLite's default of 2,000 KiB. Alert-heavy
+/// batches commit faster with it, and 64 MiB measured no faster (docs/perf.md).
 pub const WRITER_CACHE_KIB: i64 = 16 * 1024;
 
 /// Why a connection could not be configured.
