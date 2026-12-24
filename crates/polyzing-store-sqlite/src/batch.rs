@@ -82,12 +82,11 @@ fn apply_item(tx: &Transaction<'_>, seq: &mut SeqAlloc, item: &BatchItem) -> Res
 /// The highest `seq` of an event or transition visible in `tx`, or zero. Both columns are
 /// unique, so each `max` is one index lookup.
 fn highest_seq(tx: &Transaction<'_>) -> rusqlite::Result<Seq> {
-    tx.query_row(
+    tx.prepare_cached(
         "SELECT max(coalesce((SELECT max(seq) FROM events), 0),
                     coalesce((SELECT max(seq) FROM alert_transitions), 0))",
-        [],
-        |row| col::seq(row, 0),
-    )
+    )?
+    .query_row([], |row| col::seq(row, 0))
 }
 
 impl BatchCommitter for SqliteStore {

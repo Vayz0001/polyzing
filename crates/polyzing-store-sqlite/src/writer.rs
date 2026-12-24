@@ -56,6 +56,10 @@ const SAVEPOINT: &str = "SAVEPOINT polyzing_writer_job";
 const RELEASE: &str = "RELEASE polyzing_writer_job";
 const ROLLBACK_TO: &str = "ROLLBACK TO polyzing_writer_job";
 
+/// Prepared statements the write connection keeps. Batches, claims, outcomes and rule writes share
+/// it, and rusqlite's default of 16 is smaller than that set.
+const WRITER_STATEMENTS: usize = 128;
+
 /// The shortest `busy_timeout` the writer uses, so that a retry after `SQLITE_BUSY` always waits
 /// inside SQLite instead of spinning.
 const MIN_BUSY_TIMEOUT: Duration = Duration::from_millis(1);
@@ -1022,6 +1026,7 @@ fn open(
 ) -> Result<Connection, PragmaError> {
     let mut conn = Connection::open(path)?;
     pragmas::configure_writer(&conn, busy_timeout.max(MIN_BUSY_TIMEOUT))?;
+    conn.set_prepared_statement_cache_capacity(WRITER_STATEMENTS);
     let counters = Arc::clone(counters);
     conn.commit_hook(Some(move || {
         counters.commits.fetch_add(1, Ordering::Relaxed);

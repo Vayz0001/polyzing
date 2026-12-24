@@ -54,7 +54,7 @@ pub fn write_rule_state(tx: &Transaction<'_>, write: &RuleStateWrite) -> Result<
     let group = key.group.as_ref().map_or("", GroupKey::as_str);
     match write.change {
         StateChange::Replace(entry) => {
-            tx.execute(
+            tx.prepare_cached(
                 "INSERT INTO rule_state (tenant_id, rule_id, state_generation, group_key, fires,
                      last_fired_at, expires_at, open_alert)
                  SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8
@@ -63,29 +63,29 @@ pub fn write_rule_state(tx: &Transaction<'_>, write: &RuleStateWrite) -> Result<
                  ON CONFLICT (rule_id, state_generation, group_key) DO UPDATE SET
                      fires = excluded.fires, last_fired_at = excluded.last_fired_at,
                      expires_at = excluded.expires_at, open_alert = excluded.open_alert",
-                params![
-                    tenant_key(write.tenant),
-                    uuid_key(key.rule.as_uuid()),
-                    key.generation.get(),
-                    group,
-                    entry.state.fires,
-                    entry.state.last_fired_at.as_millis(),
-                    entry.expires_at.map(UtcMillis::as_millis),
-                    entry.holds_open_alert,
-                ],
-            )?;
+            )?
+            .execute(params![
+                tenant_key(write.tenant),
+                uuid_key(key.rule.as_uuid()),
+                key.generation.get(),
+                group,
+                entry.state.fires,
+                entry.state.last_fired_at.as_millis(),
+                entry.expires_at.map(UtcMillis::as_millis),
+                entry.holds_open_alert,
+            ])?;
         }
         StateChange::Remove => {
-            tx.execute(
+            tx.prepare_cached(
                 "DELETE FROM rule_state WHERE tenant_id = ?1 AND rule_id = ?2
                      AND state_generation = ?3 AND group_key = ?4",
-                (
-                    tenant_key(write.tenant),
-                    uuid_key(key.rule.as_uuid()),
-                    key.generation.get(),
-                    group,
-                ),
-            )?;
+            )?
+            .execute((
+                tenant_key(write.tenant),
+                uuid_key(key.rule.as_uuid()),
+                key.generation.get(),
+                group,
+            ))?;
         }
     }
     Ok(())
@@ -102,26 +102,27 @@ pub fn insert_suppression(
     suppression: &NewSuppression,
 ) -> Result<(), TxError> {
     let rule = uuid_key(suppression.rule.as_uuid());
-    let inserted = tx.execute(
-        "INSERT INTO suppressions (tenant_id, rule_id, rule_version, fact_key, reason, at)
-         SELECT ?1, ?2, ?3, ?4, ?5, ?6
-         WHERE EXISTS (
-                     SELECT 1 FROM rules WHERE tenant_id = ?1 AND id = ?2 AND deleted_at IS NULL)",
-        (
+    let inserted = tx
+        .prepare_cached(
+            "INSERT INTO suppressions (tenant_id, rule_id, rule_version, fact_key, reason, at)
+             SELECT ?1, ?2, ?3, ?4, ?5, ?6
+             WHERE EXISTS (
+                 SELECT 1 FROM rules WHERE tenant_id = ?1 AND id = ?2 AND deleted_at IS NULL)",
+        )?
+        .execute((
             tenant_key(suppression.tenant),
             rule,
             suppression.version.get(),
             suppression.fact.as_str(),
             suppression.reason.as_str(),
             suppression.at.as_millis(),
-        ),
-    )?;
+        ))?;
     if inserted > 0 {
-        tx.execute(
+        tx.prepare_cached(
             "DELETE FROM suppressions WHERE rule_id = ?1 AND id <= (
                  SELECT id FROM suppressions WHERE rule_id = ?1 ORDER BY id DESC LIMIT 1 OFFSET ?2)",
-            (rule, i64::try_from(SUPPRESSIONS_PER_RULE).unwrap_or(i64::MAX)),
-        )?;
+        )?
+        .execute((rule, i64::try_from(SUPPRESSIONS_PER_RULE).unwrap_or(i64::MAX)))?;
     }
     Ok(())
 }
@@ -136,7 +137,7 @@ pub fn add_rule_counters(
     tx: &Transaction<'_>,
     counters: &RuleCountersIncrement,
 ) -> Result<(), TxError> {
-    tx.execute(
+    tx.prepare_cached(
         "INSERT INTO rule_counters (tenant_id, rule_id, day, matches, fires, suppressions)
          SELECT ?1, ?2, ?3, ?4, ?5, ?6
          WHERE EXISTS (
@@ -144,15 +145,15 @@ pub fn add_rule_counters(
          ON CONFLICT (rule_id, day) DO UPDATE SET
              matches = matches + excluded.matches, fires = fires + excluded.fires,
              suppressions = suppressions + excluded.suppressions",
-        (
-            tenant_key(counters.tenant),
-            uuid_key(counters.rule.as_uuid()),
-            day_of(counters.at),
-            counters.matches,
-            counters.fires,
-            counters.suppressions,
-        ),
-    )?;
+    )?
+    .execute((
+        tenant_key(counters.tenant),
+        uuid_key(counters.rule.as_uuid()),
+        day_of(counters.at),
+        counters.matches,
+        counters.fires,
+        counters.suppressions,
+    ))?;
     Ok(())
 }
 

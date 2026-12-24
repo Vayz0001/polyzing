@@ -208,6 +208,22 @@ async fn the_write_connection_runs_wal_full_with_foreign_keys() {
 }
 
 #[tokio::test]
+async fn the_write_connection_has_its_larger_page_cache() {
+    let (_dir, path) = database().unwrap();
+    let writer = Writer::spawn(&path, Seq::ZERO).unwrap();
+    let cache = writer
+        .handle()
+        .run(WriteLane::Control, |tx, _| -> JobResult<i64> {
+            Ok(tx.pragma_query_value(None, "cache_size", |row| row.get(0))?)
+        })
+        .await
+        .unwrap();
+    // Negative means KiB; SQLite's default is -2000.
+    assert_eq!(cache, -16 * 1024);
+    writer.shutdown().await.unwrap();
+}
+
+#[tokio::test]
 async fn non_strict_tables_names_every_table_created_without_strict() {
     let (_dir, path) = database().unwrap();
     let writer = Writer::spawn(&path, Seq::ZERO).unwrap();
